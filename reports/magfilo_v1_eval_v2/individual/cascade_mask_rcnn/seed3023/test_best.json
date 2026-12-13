@@ -1,0 +1,22 @@
+{
+  "score_threshold": 0.4,
+  "min_area": 200.0,
+  "global_pq": 0.3480169748791782,
+  "mean_pq": 0.31278479771922524,
+  "sq": 0.6395947714930851,
+  "rq": 0.5441210441210443,
+  "semantic_iou": 0.45547285708410223,
+  "semantic_dice": 0.625876126603416,
+  "mean_semantic_iou": 0.4049997417016923,
+  "mean_semantic_dice": 0.5491678459503276,
+  "tp": 785.167,
+  "fp": 803.833,
+  "fn": 511.833,
+  "n_images": 192.0,
+  "n_records": 330.0,
+  "record_global_pq": 0.345673974428009,
+  "legacy_global_pq": 0.35167831223105334,
+  "legacy_tp": 1311.0,
+  "legacy_fp": 1333.0,
+  "legacy_fn": 799.0
+}
