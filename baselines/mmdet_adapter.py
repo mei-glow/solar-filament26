@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import json
 from collections import defaultdict
 from pathlib import Path
@@ -36,12 +37,14 @@ def _diff(left, right, prefix="") -> list[str]:
 
 
 def _allowed(path: str) -> bool:
+    if path.startswith("model.panoptic_head.loss_cls.class_weight["):
+        return True
     model_class = path.startswith("model.") and path.rsplit(".", 1)[-1] in {
         "num_classes", "num_things_classes", "num_stuff_classes"
     }
     dataset = path.startswith(("train_dataloader.dataset", "val_dataloader.dataset", "test_dataloader.dataset"))
     evaluator = path.startswith(("val_evaluator.", "test_evaluator.")) and path.rsplit(".", 1)[-1] in {"ann_file", "metric"}
-    runtime = path in {"work_dir", "resume", "randomness", "auto_scale_lr.enable"}
+    runtime = path in {"work_dir", "resume", "randomness", "auto_scale_lr.enable", "optim_wrapper.optimizer.lr"}
     dataloader_runtime = path == "train_dataloader.batch_size"
     checkpoint_policy = path.startswith("default_hooks.checkpoint.") and path.rsplit(".", 1)[-1] in {
         "interval", "max_keep_ckpts", "rule", "save_best", "save_last",
@@ -184,6 +187,8 @@ def main() -> None:
     cfg = Config.fromfile(args.config.resolve())
     original = cfg.to_dict()
     _set_num_classes(cfg.model)
+    if cfg.model.get("type") == "Mask2Former":
+        cfg.model.panoptic_head.loss_cls.class_weight = [1.0, 0.1]
     if _has_semantic_head(cfg.model):
         _configure_semantic_head(cfg.model)
     _set_dataset(cfg.train_dataloader.dataset, ann_file=str(args.train_json.resolve()), image_root=str(args.image_root.resolve()))
@@ -201,25 +206,38 @@ def main() -> None:
     for evaluator, annotation in ((cfg.val_evaluator, args.val_json), (cfg.test_evaluator, args.test_json)):
         if isinstance(evaluator, dict):
             evaluator["ann_file"] = str(annotation.resolve())
-            evaluator["metric"] = ["bbox", "segm"]
+            evaluator["metric"] = "segm" if args.config.stem.startswith("solov2_") else ["bbox", "segm"]
     cfg.work_dir = str(args.work_dir.resolve())
     # Several official instance heads (notably CondInst) use CUDA replication
     # padding whose backward pass has no deterministic implementation in the
     # pinned Torch 2.0 build. Keep the controlled seed, but do not request
     # strict deterministic kernels that would abort training.
     cfg.randomness = dict(seed=args.seed, deterministic=False)
-    cfg.resume = args.resume
+    chunked = (os.environ.get('ML26_CHUNKED_RESUME') == '1' and cfg.model.get('type') in {'CondInst', 'Mask2Former'})
+    cfg.resume = args.resume or (chunked and (args.work_dir / 'last_checkpoint').is_file())
     checkpoint_hook = cfg.default_hooks.checkpoint
     # Disable periodic epoch snapshots. Validation still triggers save_best.
-    checkpoint_hook.interval = -1
+    checkpoint_hook.interval = 1 if args.config.stem.startswith("solov2_") else -1
     checkpoint_hook.save_best = "coco/segm_mAP"
     checkpoint_hook.rule = "greater"
     checkpoint_hook.max_keep_ckpts = 1
-    checkpoint_hook.save_last = False
+    checkpoint_hook.save_last = args.config.stem.startswith("solov2_")
     checkpoint_hook.save_optimizer = False
     checkpoint_hook.save_param_scheduler = False
+    if chunked:
+        # Save full optimizer + scheduler state for iteration resume.
+        checkpoint_hook.interval = 5000
+        checkpoint_hook.max_keep_ckpts = 2
+        checkpoint_hook.save_last = True
+        checkpoint_hook.save_optimizer = True
+        checkpoint_hook.save_param_scheduler = True
     if "auto_scale_lr" in cfg:
         cfg.auto_scale_lr.enable = True
+    # DEVIATION (SOLOv2 only, opt-in): the auto-scaled lr (6.25e-4 at batch 1) collapses the mask head at
+    # 2048px (see scripts/debug_solov2_overfit.py). ML26_SOLOV2_LR sets the final lr directly and disables auto-scaling.
+    if args.config.stem.startswith("solov2_") and os.environ.get("ML26_SOLOV2_LR"):
+        cfg.optim_wrapper.optimizer.lr = float(os.environ["ML26_SOLOV2_LR"])
+        cfg.auto_scale_lr.enable = False
     args.work_dir.mkdir(parents=True, exist_ok=True)
     changed = _diff(original, cfg.to_dict())
     unexpected = [path for path in changed if not _allowed(path)]
@@ -229,9 +247,12 @@ def main() -> None:
         "upstream_config": str(args.config.resolve()), "changed_paths": changed,
         "shared_input_size": args.input_size,
         "semantic_target_count": semantic_target_count,
-        "invariant": "Only dataset/evaluator paths, one-class dimensions, the shared 2048 input size, per-process batch size, seed/runtime, best-only checkpoint retention, and auto LR scaling may change.",
+        "invariant": "Only dataset/evaluator paths, one-class dimensions and class loss weights, the shared 2048 input size, per-process batch size, seed/runtime, best-checkpoint selection with optional resumable periodic checkpoints, and auto LR scaling may change.",
     }, indent=2) + "\n")
     cfg.dump(args.work_dir / "adapted_config.py")
+    if 'mask2former' in args.config.name and cfg.resume:
+        from fast_resume import install_fast_resume
+        install_fast_resume()
     Runner.from_cfg(cfg).train()
 
     best_candidates = sorted(

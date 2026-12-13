@@ -285,7 +285,8 @@ def tune_stream(coco: dict, records: pd.DataFrame, probabilities, frozen: dict |
             pred_rles = [mask_to_rle_object(mask) for mask in masks]
             del masks
             for ground_truth in ground_truth_sets:
-                accumulate_metric_record(totals[config_index], pq_stats_rle(ground_truth, pred_rles))
+                accumulate_metric_record(totals[config_index], pq_stats_rle(ground_truth, pred_rles),
+                                         1.0 / len(ground_truth_sets))
             del pred_rles
         del ground_truth_sets
         del probability

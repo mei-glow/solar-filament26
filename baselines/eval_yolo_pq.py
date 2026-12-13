@@ -68,7 +68,7 @@ def main() -> None:
                 info = images[str(row.image_id)]
                 gt = [polygon_to_rle(x["segmentation"], info["height"], info["width"]) for x in annotations[str(row.image_id)]]
                 value = pq_stats_rle(gt, pred)
-                accumulate_metric_record(stat, value)
+                accumulate_metric_record(stat, value, 1.0 / len(group))
         rows.append({"score_threshold": threshold, "min_area": area,
                      **finalize_metric_totals(stat)})
     ranking = pd.DataFrame(rows).sort_values("global_pq", ascending=False)

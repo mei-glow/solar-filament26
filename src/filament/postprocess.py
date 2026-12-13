@@ -29,14 +29,40 @@ def pairwise_iou(gt_masks: list[np.ndarray], pred_masks: list[np.ndarray]) -> np
     return intersection / np.maximum(union, 1)
 
 
+def _match_one_to_one(ious: np.ndarray, threshold: float):
+    """Standard PQ matching: each GT and each prediction is used at most once.
+
+    Among pairs with IoU > threshold, choose the assignment that maximises the summed IoU
+    (Hungarian). For non-overlapping masks this equals the usual unique-match rule; for
+    overlapping predictions it stops several duplicates from all counting as TP for one GT.
+    Returns (tp, iou_sum, fp, fn).
+    """
+    n_gt, n_pred = ious.shape
+    hits = ious > threshold
+    if not hits.any():
+        return 0, 0.0, n_pred, n_gt
+    from scipy.optimize import linear_sum_assignment
+    rows_any, cols_any = np.where(hits.any(1))[0], np.where(hits.any(0))[0]
+    sub = np.where(hits[np.ix_(rows_any, cols_any)], ious[np.ix_(rows_any, cols_any)], 0.0)
+    r, c = linear_sum_assignment(sub, maximize=True)
+    keep = sub[r, c] > threshold
+    tp = int(keep.sum())
+    iou_sum = float(sub[r, c][keep].sum())
+    return tp, iou_sum, n_pred - tp, n_gt - tp
+
+
+def _legacy_counts(ious: np.ndarray, threshold: float):
+    """Historical counting (kept only for leaderboard parity): every pair with IoU > threshold
+    is a TP, so overlapping duplicates of one GT each count as TP and never as FP."""
+    hits = ious > threshold
+    return (int(hits.sum()), float(ious[hits].sum()),
+            int((hits.sum(axis=0) == 0).sum()), int((hits.sum(axis=1) == 0).sum()))
+
+
 def pq_one(gt_masks: list[np.ndarray], pred_masks: list[np.ndarray], threshold: float = 0.5):
     ious = pairwise_iou(gt_masks, pred_masks)
     if ious.size:
-        hits = ious > threshold
-        tp = int(hits.sum())
-        iou_sum = float(ious[hits].sum())
-        fp = int((hits.sum(axis=0) == 0).sum())
-        fn = int((hits.sum(axis=1) == 0).sum())
+        tp, iou_sum, fp, fn = _match_one_to_one(ious, threshold)
     else:
         tp, iou_sum = 0, 0.0
         fp, fn = len(pred_masks), len(gt_masks)
@@ -53,14 +79,12 @@ def pq_stats_rle(gt_rles: list[dict], pred_rles: list[dict], threshold: float = 
     if gt_rles and pred_rles:
         # pycocotools returns rows=detections and columns=ground truth.
         ious = mask_utils.iou(pred_rles, gt_rles, [0] * len(gt_rles)).T
-        hits = ious > threshold
-        tp = int(hits.sum())
-        iou_sum = float(ious[hits].sum())
-        fp = int((hits.sum(axis=0) == 0).sum())
-        fn = int((hits.sum(axis=1) == 0).sum())
+        tp, iou_sum, fp, fn = _match_one_to_one(ious, threshold)
+        legacy = _legacy_counts(ious, threshold)
     else:
         tp, iou_sum = 0, 0.0
         fp, fn = len(pred_rles), len(gt_rles)
+        legacy = (tp, iou_sum, fp, fn)
     denominator = tp + 0.5 * fp + 0.5 * fn
     pq = iou_sum / denominator if denominator else 0.0
     sq = iou_sum / tp if tp else 0.0
@@ -78,6 +102,7 @@ def pq_stats_rle(gt_rles: list[dict], pred_rles: list[dict], threshold: float = 
     return {
         "pq": pq, "sq": sq, "rq": rq, "iou_sum": iou_sum,
         "tp": tp, "fp": fp, "fn": fn,
+        "legacy_tp": legacy[0], "legacy_iou_sum": legacy[1], "legacy_fp": legacy[2], "legacy_fn": legacy[3],
         "semantic_intersection": intersection,
         "semantic_union": semantic_union,
         "semantic_denominator": semantic_denominator,
@@ -86,43 +111,66 @@ def pq_stats_rle(gt_rles: list[dict], pred_rles: list[dict], threshold: float = 
     }
 
 
+_WEIGHTED_KEYS = ("iou_sum", "tp", "fp", "fn", "semantic_intersection", "semantic_union", "semantic_denominator")
+
+
 def metric_totals() -> dict:
-    return {
-        "iou_sum": 0.0, "pq_sum": 0.0, "records": 0,
-        "tp": 0, "fp": 0, "fn": 0,
-        "semantic_intersection": 0.0, "semantic_union": 0.0,
-        "semantic_denominator": 0.0, "semantic_iou_sum": 0.0,
-        "semantic_dice_sum": 0.0,
-    }
+    total = {key: 0.0 for key in _WEIGHTED_KEYS}
+    total.update({
+        "pq_sum": 0.0, "records": 0.0, "semantic_iou_sum": 0.0, "semantic_dice_sum": 0.0,
+        "n_records": 0,
+        "rec_iou_sum": 0.0, "rec_tp": 0, "rec_fp": 0, "rec_fn": 0,
+        "legacy_iou_sum": 0.0, "legacy_tp": 0, "legacy_fp": 0, "legacy_fn": 0,
+    })
+    return total
 
 
-def accumulate_metric_record(total: dict, record: dict) -> None:
-    for key in (
-        "iou_sum", "tp", "fp", "fn", "semantic_intersection",
-        "semantic_union", "semantic_denominator",
-    ):
-        total[key] = total.get(key, 0) + record[key]
-    total["pq_sum"] = total.get("pq_sum", 0.0) + record["pq"]
-    total["semantic_iou_sum"] = total.get("semantic_iou_sum", 0.0) + record["semantic_iou"]
-    total["semantic_dice_sum"] = total.get("semantic_dice_sum", 0.0) + record["semantic_dice"]
-    total["records"] = total.get("records", 0) + 1
+def accumulate_metric_record(total: dict, record: dict, weight: float = 1.0) -> None:
+    """Add one annotation record.
+
+    weight = 1 / (number of annotation records of that physical image) makes every image count
+    once, whatever its number of annotators (primary metric). The unweighted record-pooled
+    numbers (rec_*) and the historical many-to-many counts (legacy_*) are kept alongside.
+    """
+    for key in _WEIGHTED_KEYS:
+        total[key] = total.get(key, 0.0) + weight * record[key]
+    total["pq_sum"] = total.get("pq_sum", 0.0) + weight * record["pq"]
+    total["semantic_iou_sum"] = total.get("semantic_iou_sum", 0.0) + weight * record["semantic_iou"]
+    total["semantic_dice_sum"] = total.get("semantic_dice_sum", 0.0) + weight * record["semantic_dice"]
+    total["records"] = total.get("records", 0.0) + weight
+    total["n_records"] = total.get("n_records", 0) + 1
+    for key in ("iou_sum", "tp", "fp", "fn"):
+        total[f"rec_{key}"] = total.get(f"rec_{key}", 0) + record[key]
+        total[f"legacy_{key}"] = total.get(f"legacy_{key}", 0) + record.get(f"legacy_{key}", record[key])
+
+
+def _pq(iou_sum, tp, fp, fn) -> float:
+    denominator = tp + 0.5 * fp + 0.5 * fn
+    return iou_sum / denominator if denominator else 0.0
 
 
 def finalize_metric_totals(total: dict) -> dict:
     denominator = total["tp"] + 0.5 * total["fp"] + 0.5 * total["fn"]
-    records = max(total["records"], 1)
+    images = max(total["records"], 1e-12)
     return {
+        # primary: one-to-one matching, every physical image weighted once
         "global_pq": total["iou_sum"] / denominator if denominator else 0.0,
-        "mean_pq": total["pq_sum"] / records,
-        "sq": total["iou_sum"] / max(total["tp"], 1),
+        "mean_pq": total["pq_sum"] / images,
+        "sq": total["iou_sum"] / max(total["tp"], 1e-12) if total["tp"] else 0.0,
         "rq": total["tp"] / denominator if denominator else 0.0,
         "semantic_iou": total["semantic_intersection"] / total["semantic_union"]
         if total["semantic_union"] else 0.0,
         "semantic_dice": 2.0 * total["semantic_intersection"] / total["semantic_denominator"]
         if total["semantic_denominator"] else 0.0,
-        "mean_semantic_iou": total["semantic_iou_sum"] / records,
-        "mean_semantic_dice": total["semantic_dice_sum"] / records,
-        "tp": int(total["tp"]), "fp": int(total["fp"]), "fn": int(total["fn"]),
+        "mean_semantic_iou": total["semantic_iou_sum"] / images,
+        "mean_semantic_dice": total["semantic_dice_sum"] / images,
+        "tp": round(float(total["tp"]), 3), "fp": round(float(total["fp"]), 3), "fn": round(float(total["fn"]), 3),
+        "n_images": round(float(total["records"]), 3), "n_records": int(total["n_records"]),
+        # secondary: one-to-one matching, every annotation record counted (multi-annotated images weigh more)
+        "record_global_pq": _pq(total["rec_iou_sum"], total["rec_tp"], total["rec_fp"], total["rec_fn"]),
+        # historical: many-to-many counting, record-pooled (leaderboard parity only)
+        "legacy_global_pq": _pq(total["legacy_iou_sum"], total["legacy_tp"], total["legacy_fp"], total["legacy_fn"]),
+        "legacy_tp": int(total["legacy_tp"]), "legacy_fp": int(total["legacy_fp"]), "legacy_fn": int(total["legacy_fn"]),
     }
 
 

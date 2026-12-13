@@ -115,14 +115,15 @@ def pooled_pq(coco: dict, records_frame: pd.DataFrame, predictions: dict[str, li
     encoded_predictions = {
         name: [mask_to_rle_object(mask) for mask in masks] for name, masks in predictions.items()
     }
-    for row in records_frame.itertuples(index=False):
+    records_per_image = records_frame.groupby("file_name")["file_name"].transform("size").to_numpy()
+    for row, n_records in zip(records_frame.itertuples(index=False), records_per_image):
         info = images[str(row.image_id)]
         ground_truth = [
             polygon_to_rle(item["segmentation"], int(info["height"]), int(info["width"]))
             for item in annotations[str(row.image_id)]
         ]
         values = pq_stats_rle(ground_truth, encoded_predictions.get(row.file_name, []))
-        accumulate_metric_record(stats, values)
+        accumulate_metric_record(stats, values, 1.0 / n_records)
     return finalize_metric_totals(stats)
 
 

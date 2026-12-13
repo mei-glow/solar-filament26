@@ -86,5 +86,5 @@ def score_payloads(payloads: dict, candidates: pd.DataFrame, score_column: str, 
         stats["selected"] += len(predictions)
         for gt in ground_truth:
             values = pq_stats_rle(gt, predictions)
-            accumulate_metric_record(stats, values)
+            accumulate_metric_record(stats, values, 1.0 / len(ground_truth))
     return {**finalize_metric_totals(stats), "selected_instances": int(stats["selected"])}

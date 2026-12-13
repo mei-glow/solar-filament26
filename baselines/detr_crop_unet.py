@@ -199,8 +199,9 @@ def tune(coco, records, cache, frozen=None):
         totals = metric_totals()
         for name, items in cache.items():
             prediction_rles = resolve_scored_rles(items, score, area)
-            for ground_truth in ground_truth_by_name.get(name, []):
-                accumulate_metric_record(totals, pq_stats_rle(ground_truth, prediction_rles))
+            gt_sets = ground_truth_by_name.get(name, [])
+            for ground_truth in gt_sets:
+                accumulate_metric_record(totals, pq_stats_rle(ground_truth, prediction_rles), 1.0 / len(gt_sets))
             del prediction_rles
         rows.append({
             "score_threshold": score,

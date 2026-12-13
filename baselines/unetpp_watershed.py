@@ -168,7 +168,7 @@ def evaluate(args):
             for row in group.itertuples(index=False):
                 info = images[str(row.image_id)]; gt = [polygon_to_rle(x["segmentation"], info["height"], info["width"]) for x in annotations[str(row.image_id)]]
                 value = pq_stats_rle(gt, prediction)
-                accumulate_metric_record(stat, value)
+                accumulate_metric_record(stat, value, 1.0 / len(group))
         rows.append({"threshold": threshold, "min_distance": distance, "min_area": area,
                      **finalize_metric_totals(stat)})
     ranking = pd.DataFrame(rows).sort_values("global_pq", ascending=False); ranking.to_csv(args.output_dir / f"{args.split}_pq.csv", index=False)
